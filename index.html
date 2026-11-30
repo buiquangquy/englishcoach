@@ -172,7 +172,7 @@ details.sec>.body{padding:0 16px 14px}
 
 <script>
 'use strict';
-const APP_VERSION = '1.1';
+const APP_VERSION = '1.2';
 
 /* ================= UTILS ================= */
 const $ = (s, r = document) => r.querySelector(s);
@@ -370,8 +370,14 @@ async function blobToWav16k(blob) {
   if (!off) throw new Error('no offline ctx');
   const src = off.createBufferSource(); src.buffer = audio; src.connect(off.destination); src.start(0);
   const rendered = await new Promise((res, rej) => { off.oncomplete = e => res(e.renderedBuffer); const p = off.startRendering(); if (p && p.then) p.then(res, rej); });
-  const data = rendered.getChannelData(0);
-  let peak = 0; for (let i = 0; i < data.length; i += 8) peak = Math.max(peak, Math.abs(data[i]));
+  const full = rendered.getChannelData(0);
+  let peak = 0; for (let i = 0; i < full.length; i += 4) peak = Math.max(peak, Math.abs(full[i]));
+  // cắt khoảng lặng đầu/cuối để file gửi đi nhỏ hơn → chấm nhanh hơn
+  const th = Math.max(0.012, peak * 0.08); let a0 = 0, a1 = full.length - 1;
+  while (a0 < full.length && Math.abs(full[a0]) < th) a0++;
+  while (a1 > a0 && Math.abs(full[a1]) < th) a1--;
+  const padS = Math.round(sr * 0.3);
+  const data = a1 > a0 ? full.subarray(Math.max(0, a0 - padS), Math.min(full.length, a1 + padS)) : full;
   const ab = new ArrayBuffer(44 + data.length * 2), v = new DataView(ab);
   const ws = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
   ws(0, 'RIFF'); v.setUint32(4, 36 + data.length * 2, true); ws(8, 'WAVE'); ws(12, 'fmt ');
@@ -397,8 +403,21 @@ function alignWords(target, heard) {
 }
 function tokensHtml(target) { return tokens(target).map((t, i) => `<span class="tk" data-i="${i}" data-act="say" data-t="${esc(t.replace(/[^\w'’-]/g, ''))}">${esc(t)}</span>`).join(' '); }
 function mapAiWords(target, words) {
-  const toks = tokens(target), out = new Array(toks.length).fill(null); let k = 0;
-  const ws = arr(words);
+  const toks = tokens(target), ws = arr(words).filter(Boolean);
+  if (ws.length && ws.every(w => w.i != null && w.status !== 'good')) {
+    // AI chỉ trả các từ có lỗi (kèm vị trí) → các từ còn lại là đọc tốt
+    const out = toks.map(t => tokKey(t) ? { word: t, status: 'good' } : null);
+    ws.forEach(w => {
+      let i = num(w.i, -1); const key = tokKey(w.word);
+      if (key && (i < 0 || i >= toks.length || tokKey(toks[i]) !== key)) {
+        let best = -1; toks.forEach((t, j) => { if (tokKey(t) === key && (best < 0 || Math.abs(j - i) < Math.abs(best - i))) best = j; }); if (best >= 0) i = best;
+      }
+      if (i >= 0 && i < toks.length) out[i] = w;
+    });
+    return out;
+  }
+  if (!ws.length) return toks.map(t => tokKey(t) ? { word: t, status: 'good' } : null);
+  const out = new Array(toks.length).fill(null); let k = 0;
   toks.forEach((t, i) => {
     const key = tokKey(t); if (!key) return;
     for (let s = k; s < Math.min(ws.length, k + 4); s++) { if (tokKey(ws[s] && ws[s].word) === key) { out[i] = ws[s]; k = s + 1; return; } }
@@ -641,7 +660,23 @@ function completeLesson() {
 }
 
 /* ================= SPEAK MODAL ================= */
+let lastWarm = 0;
+function warmServer() { if (hasApi() && Date.now() - lastWarm > 4 * 60e3) { lastWarm = Date.now(); api('ping', {}, 30000).catch(() => { }); } }
+async function scoreAudio(target, blob, dur) {
+  if (!blob || dur < 800) throw new Error('Bản ghi quá ngắn, hãy thử lại.');
+  let wav = null; try { wav = await blobToWav16k(blob); } catch (e) { wav = null; }
+  if (wav && wav.peak < 0.015) throw new Error('Không nghe thấy tiếng. Kiểm tra micro và đọc to hơn nhé.');
+  const b64 = await blobToB64(wav || blob);
+  const mime = wav ? 'audio/wav' : (blob.type.split(';')[0] || 'audio/webm');
+  return api('aiPronounce', { target, audio: b64, mime, accent: S.settings.accent }, 100000);
+}
+function saveAttempt(target, r) {
+  const a = { id: uid('a'), ts: Date.now(), date: today(), target, score: Math.round(num(r.overall)), acc: r.accuracy, flu: r.fluency, transcript: r.transcript || '', issues: arr(r.key_issues_vi).slice(0, 3), mode: r.quick ? 'quick' : 'ai' };
+  S.attempts.push(a); act('p'); save(); push('saveAttempt', { attempt: a });
+  return a;
+}
 function openSpeak(target, opts = {}) {
+  warmServer();
   target = String(target || '').replace(/\\n/g, ' ').trim(); if (!target) return;
   const mode = hasApi() ? 'ai' : (SRec ? 'quick' : null);
   let state = 'idle', timer = null, t0 = 0, sr = null;
@@ -682,20 +717,17 @@ function openSpeak(target, opts = {}) {
       return;
     }
     if (state === 'rec') {
-      clearInterval(timer); state = 'busy'; mic.className = 'mic busy'; st.textContent = 'Đang chấm điểm…';
+      clearInterval(timer); state = 'busy'; mic.className = 'mic busy';
+      const tw = Date.now(); st.textContent = 'Đang chấm điểm…';
+      timer = setInterval(() => { st.textContent = 'Đang chấm điểm… ' + Math.floor((Date.now() - tw) / 1000) + 's'; }, 500);
       resEl.innerHTML = '<div class="loading">AI đang nghe bản ghi của bạn</div>';
       try {
         const dur = Date.now() - t0; const blob = await Rec.stop();
-        if (!blob || dur < 800) throw new Error('Bản ghi quá ngắn, hãy thử lại.');
-        let wav = null; try { wav = await blobToWav16k(blob); } catch (e) { wav = null; }
-        if (wav && wav.peak < 0.015) throw new Error('Không nghe thấy tiếng. Kiểm tra micro và đọc to hơn nhé.');
-        const b64 = await blobToB64(wav || blob);
-        const mime = wav ? 'audio/wav' : (blob.type.split(';')[0] || 'audio/webm');
-        const r = await api('aiPronounce', { target, audio: b64, mime, accent: S.settings.accent }, 100000);
-        showSpeakResult(r);
+        const r = await scoreAudio(target, blob, dur);
+        clearInterval(timer); showSpeakResult(r);
         st.textContent = 'Chạm micro để thử lại';
-      } catch (e) { resEl.innerHTML = ''; st.textContent = '⚠️ ' + e.message; }
-      finally { state = 'idle'; mic.className = 'mic'; }
+      } catch (e) { clearInterval(timer); resEl.innerHTML = ''; st.textContent = '⚠️ ' + e.message; }
+      finally { clearInterval(timer); state = 'idle'; mic.className = 'mic'; }
     }
   };
   function showSpeakResult(r) {
@@ -711,8 +743,7 @@ function openSpeak(target, opts = {}) {
       ${r.intonation_vi ? `<p class="small">🎵 ${esc(r.intonation_vi)}</p>` : ''}
       ${r.encourage_vi ? `<p class="small muted">${esc(r.encourage_vi)}</p>` : ''}
       <div class="row">${Rec.url && !r.quick ? '<button class="btn sec sm" data-act="playMine">▶ Nghe giọng bạn</button>' : ''}<button class="btn sec sm" data-act="say" data-t="${esc(target)}">🔊 Nghe lại mẫu</button></div></div>`;
-    const a = { id: uid('a'), ts: Date.now(), date: today(), target, score: overall, acc: r.accuracy, flu: r.fluency, transcript: r.transcript || '', issues: arr(r.key_issues_vi).slice(0, 3), mode: r.quick ? 'quick' : 'ai' };
-    S.attempts.push(a); act('p'); save(); push('saveAttempt', { attempt: a });
+    const a = saveAttempt(target, r);
     if (opts.onResult) opts.onResult(a);
   }
   return m;
@@ -896,8 +927,8 @@ function renderProgress() {
 /* ================= PLACEMENT TEST ================= */
 let T = null;
 function startTest() {
-  T = { st: 'intro', b: 0, q: 0, bc: 0, bw: 0, vg: {}, ord: VG.map(bl => bl.items.map(it => shuffle(it.o.map((_, i) => i)))), lord: LIS.map(it => shuffle(it.o.map((_, i) => i))), li: 0, lisOk: 0, plays: 0, spk: {}, wr: null, res: {} };
-  openModal('<div id="tst"></div>', { full: true, confirmClose: 'Thoát bài test? Kết quả chưa lưu sẽ mất.', onClose: () => { T = null; try { speechSynthesis.cancel(); } catch (e) { } render(); } });
+  T = { st: 'intro', b: 0, q: 0, bc: 0, bw: 0, vg: {}, ord: VG.map(bl => bl.items.map(it => shuffle(it.o.map((_, i) => i)))), lord: LIS.map(it => shuffle(it.o.map((_, i) => i))), li: 0, lisOk: 0, plays: 0, spk: {}, spkSt: {}, recI: null, wr: null, res: {} };
+  openModal('<div id="tst"></div>', { full: true, confirmClose: 'Thoát bài test? Kết quả chưa lưu sẽ mất.', onClose: () => { if (T) clearTimeout(T.recTimer); T = null; Rec.cancel(); try { speechSynthesis.cancel(); } catch (e) { } render(); } });
   drawTest();
 }
 function drawTest() {
@@ -919,8 +950,10 @@ function drawTest() {
   } else if (T.st === 'spk') {
     const can = hasApi() || SRec;
     h = `<p class="small">Bấm 🎙️ ở từng câu, đọc to rõ ràng. Có thể bấm 🔊 nghe mẫu trước.</p>${can ? '' : '<p class="small" style="color:var(--bad)">Máy chưa có kết nối AI và không hỗ trợ nhận giọng – hãy bỏ qua phần này.</p>'}
-      ${SPK_TEST.map((s, i) => `<div class="srow"><div class="grow">${esc(s)}</div>${spBadge(T.spk[i])}${sayBtn(s)}<button class="mini" data-act="tSpk" data-i="${i}" ${can ? '' : 'disabled'}>🎙️</button></div>`).join('')}
-      <div class="row" style="margin-top:16px"><button class="btn grow" data-act="tNext" ${Object.keys(T.spk).length ? '' : 'disabled'}>Tiếp tục</button><button class="btn ghost" data-act="tSkipSpk">Bỏ qua</button></div>`;
+      ${hasApi() ? '<p class="small muted">Chạm 🎙️ → đọc → chạm ⏹ để dừng. Không cần chờ chấm xong, đọc luôn câu tiếp theo; điểm sẽ tự hiện.</p>' : ''}
+      ${SPK_TEST.map((s, i) => { const st = T.spkSt[i]; const icon = st === 'rec' ? '⏹' : '🎙️'; const badge = st === 'busy' ? '<span class="badge">⏳ chấm…</span>' : st === 'err' ? '<span class="badge bad">lỗi</span>' : spBadge(T.spk[i]);
+        return `<div class="srow"><div class="grow">${esc(s)}${st === 'rec' ? '<div class="small" style="color:var(--bad)">● Đang ghi âm…</div>' : ''}</div>${badge}${sayBtn(s)}<button class="mini" ${st === 'rec' ? 'style="background:var(--bad);color:#fff;border-color:var(--bad)"' : ''} data-act="${hasApi() ? 'tRec' : 'tSpk'}" data-i="${i}" ${can ? '' : 'disabled'}>${icon}</button></div>`; }).join('')}
+      ${(() => { const busy = Object.values(T.spkSt).filter(x => x === 'busy').length; return `<div class="row" style="margin-top:16px"><button class="btn grow" data-act="tNext" ${Object.keys(T.spk).length && !busy && T.recI == null ? '' : 'disabled'}>${busy ? 'Đang chấm ' + busy + ' câu…' : 'Tiếp tục'}</button><button class="btn ghost" data-act="tSkipSpk">Bỏ qua</button></div>`; })()}`;
   } else if (T.st === 'wr') {
     h = `<p><b>${esc(WR_TEST.vi)}</b></p><p class="small muted ex-en">${esc(WR_TEST.en)}</p><textarea id="tWr" rows="8" placeholder="Dear …,">${esc(T.wrText || '')}</textarea><div class="small muted" id="tWc">${wc(T.wrText || '')} từ</div>
       <div class="row" style="margin-top:12px"><button class="btn grow" data-act="tWr" id="tWrBtn" ${hasApi() ? '' : 'disabled'}>✨ Nộp & chấm</button><button class="btn ghost" data-act="tSkipWr">Bỏ qua</button></div>${hasApi() ? '' : '<p class="small muted">Cần kết nối AI để chấm bài viết.</p>'}`;
@@ -953,7 +986,7 @@ function tAnswerVG(j) {
 function tAnswerLis(j) {
   if (j === 0) T.lisOk++;
   T.li++; T.plays = 0; try { speechSynthesis.cancel(); } catch (e) { }
-  if (T.li >= LIS.length) { T.res.listening = ['A1', 'A1', 'A1', 'A2', 'A2', 'B1', 'B1', 'B2', 'B2'][T.lisOk]; T.st = 'spk'; }
+  if (T.li >= LIS.length) { T.res.listening = ['A1', 'A1', 'A1', 'A2', 'A2', 'B1', 'B1', 'B2', 'B2'][T.lisOk]; T.st = 'spk'; warmServer(); }
   drawTest();
 }
 function tFinishSpk(skip) {
@@ -1080,6 +1113,22 @@ const ACT = {
   tPlay: b => { if (T.plays >= 3) return; T.plays++; speak(LIS[T.li].say, !!b.dataset.slow); drawTest(); },
   tLis: b => tAnswerLis(+b.dataset.j),
   tSpk: b => { const i = +b.dataset.i; openSpeak(SPK_TEST[i], { onResult: a => { T && (T.spk[i] = a.score); } }); const m = topModal(); const oc = m._opts.onClose; m._opts.onClose = () => { oc && oc(); drawTest(); }; },
+  tRec: async b => {
+    const i = +b.dataset.i;
+    if (T.recI != null && T.recI !== i) return toast('Đang ghi câu khác – chạm ⏹ để dừng trước');
+    if (T.recI === i) {
+      clearTimeout(T.recTimer); T.recI = null; T.spkSt[i] = 'busy'; drawTest();
+      const dur = Date.now() - T.recT0; const blob = await Rec.stop(); const TT = T;
+      scoreAudio(SPK_TEST[i], blob, dur).then(r => { const a = saveAttempt(SPK_TEST[i], r); if (T !== TT) return; T.spk[i] = a.score; T.spkSt[i] = 'done'; drawTest(); })
+        .catch(e => { if (T !== TT) return; T.spkSt[i] = 'err'; toast('Câu ' + (i + 1) + ': ' + e.message, 4500); drawTest(); });
+      return;
+    }
+    try {
+      try { speechSynthesis.cancel(); } catch (e) { }
+      warmServer(); await Rec.start(); T.recI = i; T.recT0 = Date.now(); T.spkSt[i] = 'rec'; drawTest();
+      T.recTimer = setTimeout(() => { const btn = document.querySelector('[data-act=tRec][data-i="' + i + '"]'); if (T && T.recI === i && btn) btn.click(); }, 25000);
+    } catch (e) { toast(micErr(e), 4500); }
+  },
   tNext: () => tFinishSpk(false),
   tSkipSpk: () => tFinishSpk(true),
   tWr: async b => {
