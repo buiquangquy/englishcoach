@@ -1,0 +1,17 @@
+{
+  "name": "English Coach",
+  "short_name": "English",
+  "description": "Học tiếng Anh nghiệp vụ: test trình độ, bài học AI mỗi ngày, sổ từ, chấm phát âm",
+  "lang": "vi",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f3f5fa",
+  "theme_color": "#2f5bea",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
