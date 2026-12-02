@@ -1,5 +1,5 @@
-/* English Coach – service worker v1.2 */
-const CACHE = 'english-coach-v1.2';
+/* English Coach – service worker v1.4 */
+const CACHE = 'english-coach-v1.4';
 const ASSETS = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png', './avatar.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS))); self.skipWaiting(); });
 self.addEventListener('activate', e => {
